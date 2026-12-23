@@ -13,6 +13,10 @@ button{font:inherit;padding:11px 14px;margin:6px 6px 6px 0;border:0;border-radiu
 button:disabled{opacity:.4}
 #view{height:60vh;border:1px solid var(--line);touch-action:none}
 #pick{width:100%;display:none}
+#view.full{position:fixed;inset:0;height:100%;z-index:5;border:0}
+#pad{display:none;position:fixed;inset:auto 0 0 0;z-index:6;justify-content:space-between;padding:12px 8px 28px;user-select:none;-webkit-user-select:none;touch-action:none}
+#pad button{width:72px;height:72px;margin:0 3px;opacity:.85;touch-action:none}
+#exit{display:none;position:fixed;top:12px;right:12px;z-index:6}
 </style></head><body><main>
 <h1>Zim Terrain Maker</h1>
 <p>Use maps that cover exactly the same area, cropped to the same edges, north up.</p>
@@ -28,8 +32,10 @@ button:disabled{opacity:.4}
 <label>Detail<select id="res"><option value="128">Light</option><option value="256" selected>Medium</option><option value="512">High</option></select></label>
 <label>Height exaggeration<input type="range" id="ex" min="1" max="30" value="10"></label>
 <button id="build">Build 3D model</button><button id="save" disabled>Download GLB</button>
-<p id="msg" role="status"></p>
+<button id="drive" disabled>Drive</button><p id="msg" role="status"></p>
 <div id="view"></div>
+<button id="exit">Stop driving</button>
+<div id="pad"><div><button data-k="l">Left</button><button data-k="r">Right</button></div><div><button data-k="b">Brake</button><button data-k="g">Go</button></div></div>
 </main>
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
 <script type="module">
@@ -104,7 +110,37 @@ scene.background=new THREE.Color(0x9fc3d6);
 const sun=new THREE.DirectionalLight(0xffffff,2);sun.position.set(-1,2,1);scene.add(sun,new THREE.AmbientLight(0xffffff,1));
 const fit=()=>{const e=$('view');renderer.setSize(e.clientWidth,e.clientHeight);cam.aspect=e.clientWidth/e.clientHeight;cam.updateProjectionMatrix()};
 addEventListener('resize',fit);fit();
-renderer.setAnimationLoop(()=>renderer.render(scene,cam));
+let ground, blocks=new Map(), size, start, driving=false, speed=0, heading=0;
+const keys={}, car=new THREE.Group(), clock=new THREE.Clock();
+const box=(w,h,d,c,y)=>{const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),new THREE.MeshStandardMaterial({color:c}));m.position.y=y;car.add(m)};
+box(2,.8,4.2,0xc62828,.8);box(1.8,.7,2,0x222831,1.5);car.visible=false;scene.add(car);
+const hit=(x,z)=>(blocks.get(Math.floor(x/50)+','+Math.floor(z/50))||[]).some(p=>{
+  let inside=false;for(let i=0,j=p.length-1;i<p.length;j=i++){const[a,b]=p[i],[c,d]=p[j];if((b>z)!==(d>z)&&x<(c-a)*(z-b)/(d-b)+a)inside=!inside}return inside});
+function drive(dt){
+  const [w,d,k]=size;
+  speed+=((keys.g?14:0)-(keys.b?24:0))*dt; speed-=speed*(keys.g?.3:.9)*dt; speed=Math.max(-8,Math.min(33,speed));
+  heading+=((keys.l?1:0)-(keys.r?1:0))*1.8*dt*Math.max(-1,Math.min(1,speed/6));
+  const fx=Math.sin(heading), fz=Math.cos(heading), p=car.position;
+  const x=p.x+fx*speed*k*dt, z=p.z+fz*speed*k*dt, n=Math.sign(speed)*2*k;
+  if(Math.abs(x)>w/2||Math.abs(z)>d/2||hit(x+fx*n,z+fz*n))speed=0; else{p.x=x;p.z=z}
+  p.y=ground(p.x,p.z)+k; car.rotation.y=heading;
+  cam.position.set(p.x-fx*14*k,p.y+6*k,p.z-fz*14*k);cam.lookAt(p.x+fx*8*k,p.y+1.5*k,p.z+fz*8*k);
+}
+renderer.setAnimationLoop(()=>{const dt=Math.min(clock.getDelta(),.05);if(driving)drive(dt);renderer.render(scene,cam)});
+const setDriving=on=>{
+  driving=on;car.visible=on;ctl.enabled=!on;speed=0;for(const k in keys)keys[k]=false;
+  $('view').classList.toggle('full',on);$('pad').style.display=on?'flex':'none';$('exit').style.display=on?'block':'none';
+  cam.near=on?1:10;
+  if(on){const [x,z]=start||[0,0];car.scale.setScalar(size[2]);car.position.set(x,ground(x,z),z)}
+  else{ctl.target.copy(car.position);cam.position.set(car.position.x,car.position.y+600,car.position.z+800);ctl.update()}
+  fit();
+};
+$('drive').onclick=()=>setDriving(true);$('exit').onclick=()=>setDriving(false);
+for(const b of document.querySelectorAll('#pad button')){
+  b.onpointerdown=e=>{e.preventDefault();b.setPointerCapture(e.pointerId);keys[b.dataset.k]=true};
+  b.onpointerup=b.onpointercancel=()=>keys[b.dataset.k]=false;
+  b.oncontextmenu=e=>e.preventDefault();
+}
 
 $('build').onclick=()=>{try{
   if(!heights)return say('Add a heightmap or download real heights first.');
@@ -119,6 +155,13 @@ $('build').onclick=()=>{try{
   const p=g.attributes.position,uv=g.attributes.uv;
   for(let k=0;k<p.count;k++)p.setY(k,H(uv.getX(k),1-uv.getY(k)));
   g.computeVertexNormals();
+  const G=(u,t)=>{
+    const x=Math.max(0,Math.min(1,u))*(R-1), y=Math.max(0,Math.min(1,t))*(R-1), i=Math.min(R-2,x|0), j=Math.min(R-2,y|0), a=x-i, b=y-j;
+    const v=(i,j)=>p.getY(j*R+i);
+    return a+b<=1 ? v(i,j)+(v(i+1,j)-v(i,j))*a+(v(i,j+1)-v(i,j))*b
+      : v(i+1,j+1)+(v(i,j+1)-v(i+1,j+1))*(1-a)+(v(i+1,j)-v(i+1,j+1))*(1-b);
+  };
+  blocks=new Map(); ground=(X,Z)=>G(X/WIDTH+.5,Z/depth+.5); size=[WIDTH,depth,k1]; start=null;
   const c=canvas(2048,2048),x=c.getContext('2d');
   x.fillStyle='#8c8a55';x.fillRect(0,0,2048,2048);
   if(texImg)x.drawImage(texImg,0,0,2048,2048);
@@ -133,34 +176,39 @@ $('build').onclick=()=>{try{
   model=new THREE.Group();
   const land=new THREE.Mesh(g,new THREE.MeshStandardMaterial({map,roughness:1}));land.name='terrain';model.add(land);
   const ribbons=(lines,half,color,name,lift)=>{
-    const pos=[], step=depth/(R-1)/2;
+    const pos=[], step=depth/(R-1)/4;
         for(const line of lines)for(let s=1;s<line.length;s++){
       const P=q=>[(q[0]-W)/(E-W),(N-q[1])/(N-S)], A=P(line[s-1]), B=P(line[s]);
+      if([A,B].some(e=>e[0]<0||e[0]>1||e[1]<0||e[1]>1))continue;
       const dx=(B[0]-A[0])*WIDTH, dz=(B[1]-A[1])*depth, len=Math.hypot(dx,dz); if(!len)continue;
       const ox=-dz/len*half, oz=dx/len*half, parts=Math.ceil(len/step);
-      const V=(f,side)=>{const u=A[0]+(B[0]-A[0])*f,t=A[1]+(B[1]-A[1])*f,X=(u-.5)*WIDTH+ox*side,Z=(t-.5)*depth+oz*side;
-        return [X,H(Math.max(0,Math.min(1,X/WIDTH+.5)),Math.max(0,Math.min(1,Z/depth+.5)))+lift,Z]};
+      const V=(f,side)=>{const e=half/len,F=f*(1+2*e)-e,u=A[0]+(B[0]-A[0])*F,t=A[1]+(B[1]-A[1])*F,X=(u-.5)*WIDTH+ox*side,Z=(t-.5)*depth+oz*side;
+        return [X,ground(X,Z)+lift,Z]};
       for(let q=0;q<parts;q++){const f=q/parts,h=(q+1)/parts;
-        if([A,B].some(e=>e[0]<0||e[0]>1||e[1]<0||e[1]>1))break;
         pos.push(...V(f,1),...V(h,1),...V(f,-1),...V(f,-1),...V(h,1),...V(h,-1));}
     }
     if(pos.length){const rg=new THREE.BufferGeometry();rg.setAttribute('position',new THREE.Float32BufferAttribute(pos,3));rg.computeVertexNormals();
       const m=new THREE.Mesh(rg,new THREE.MeshStandardMaterial({color,side:THREE.DoubleSide}));m.name=name;model.add(m);}
   };
-  if(geo)ribbons((geo.features||[]).flatMap(f=>f.geometry?.type==='LineString'?[f.geometry.coordinates]:f.geometry?.type==='MultiLineString'?f.geometry.coordinates:[]),Math.max(4*k1,3),0x2d2d30,'roads',Math.max(k1,.4));
+  if(geo)ribbons((geo.features||[]).flatMap(f=>f.geometry?.type==='LineString'?[f.geometry.coordinates]:f.geometry?.type==='MultiLineString'?f.geometry.coordinates:[]),Math.max(4*k1,3),0x2d2d30,'roads',1.2*k1);
   if(osm){
     const ll=e=>e.geometry.map(q=>[q.lon,q.lat]), pick=f=>osm.filter(e=>!e.tags.building&&f(e.tags)).map(ll);
     const major=t=>/motorway|trunk|primary|secondary/.test(t.highway||''), path=t=>/footway|path|steps|cycleway|pedestrian/.test(t.highway||'');
-    ribbons(pick(major),6*k1,0x2d2d30,'roads_main',.5*k1);
-    ribbons(pick(t=>t.highway&&!major(t)&&!path(t)),3.5*k1,0x45454a,'roads_local',.4*k1);
-    ribbons(pick(path),1*k1,0xb5a58a,'paths',.3*k1);
-    ribbons(pick(t=>t.railway),1.5*k1,0x6b4a35,'railways',.6*k1);
-    ribbons(pick(t=>t.waterway),4*k1,0x3f7fb0,'water',.2*k1);
+    const road=pick(t=>t.highway&&!path(t)).flat().map(q=>[((q[0]-W)/(E-W)-.5)*WIDTH,((N-q[1])/(N-S)-.5)*depth]);
+    start=road.sort((a,b)=>Math.hypot(...a)-Math.hypot(...b))[0]||null;
+    ribbons(pick(major),6*k1,0x2d2d30,'roads_main',.9*k1);
+    ribbons(pick(t=>t.highway&&!major(t)&&!path(t)),3.5*k1,0x45454a,'roads_local',.8*k1);
+    ribbons(pick(path),1*k1,0xb5a58a,'paths',.7*k1);
+    ribbons(pick(t=>t.railway),1.5*k1,0x6b4a35,'railways',1*k1);
+    ribbons(pick(t=>t.waterway),4*k1,0x3f7fb0,'water',.6*k1);
     const parts=[];
     for(const e of osm){
       if(!e.tags.building||e.geometry.length<4)continue;
       const pts=e.geometry.slice(0,-1).map(q=>[((q.lon-W)/(E-W)-.5)*WIDTH,((N-q.lat)/(N-S)-.5)*depth]);
       if(pts.some(([X,Z])=>Math.abs(X)>WIDTH/2||Math.abs(Z)>depth/2))continue;
+      const xs=pts.map(q=>q[0]), zs=pts.map(q=>q[1]);
+      for(let i=Math.floor(Math.min(...xs)/50);i<=Math.floor(Math.max(...xs)/50);i++)
+        for(let j=Math.floor(Math.min(...zs)/50);j<=Math.floor(Math.max(...zs)/50);j++){const key=i+','+j;if(!blocks.has(key))blocks.set(key,[]);blocks.get(key).push(pts)}
       const m=parseFloat(e.tags.height)||parseFloat(e.tags['building:levels'])*3||4;
       const base=Math.min(...pts.map(([X,Z])=>H(X/WIDTH+.5,Z/depth+.5)));
       const b=new THREE.ExtrudeGeometry(new THREE.Shape(pts.map(([X,Z])=>new THREE.Vector2(X,-Z))),{depth:m*k1,bevelEnabled:false});
@@ -169,7 +217,7 @@ $('build').onclick=()=>{try{
     if(parts.length){const m=new THREE.Mesh(mergeGeometries(parts),new THREE.MeshStandardMaterial({color:0xd9c3a5}));m.name='buildings';model.add(m);}
   }
   scene.add(model);
-  const mid=H(.5,.5);ctl.target.set(0,mid,0);cam.position.set(0,mid+WIDTH*.6,WIDTH*.8);ctl.update();$('save').disabled=false;say('Built. Drag to turn, pinch to zoom.');
+  const mid=H(.5,.5);ctl.target.set(0,mid,0);cam.position.set(0,mid+WIDTH*.6,WIDTH*.8);ctl.update();$('save').disabled=false;$('drive').disabled=false;say('Built. Drag to turn, pinch to zoom.');
 }catch(e){say(e.message)}};
 
 $('save').onclick=()=>new GLTFExporter().parse(model,buf=>{
