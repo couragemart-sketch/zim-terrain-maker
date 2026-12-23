@@ -130,7 +130,7 @@ renderer.setAnimationLoop(()=>{const dt=Math.min(clock.getDelta(),.05);if(drivin
 const setDriving=on=>{
   driving=on;car.visible=on;ctl.enabled=!on;speed=0;for(const k in keys)keys[k]=false;
   $('view').classList.toggle('full',on);$('pad').style.display=on?'flex':'none';$('exit').style.display=on?'block':'none';
-  cam.near=on?1:10;
+  cam.near=on?1:10;scene.fog=on?new THREE.Fog(0x9fc3d6,200,1500):null;
   if(on){const [x,z]=start||[0,0];car.scale.setScalar(size[2]);car.position.set(x,ground(x,z),z)}
   else{ctl.target.copy(car.position);cam.position.set(car.position.x,car.position.y+600,car.position.z+800);ctl.update()}
   fit();
@@ -154,6 +154,8 @@ $('build').onclick=()=>{try{
   const g=new THREE.PlaneGeometry(WIDTH,depth,R-1,R-1);g.rotateX(-Math.PI/2);
   const p=g.attributes.position,uv=g.attributes.uv;
   for(let k=0;k<p.count;k++)p.setY(k,H(uv.getX(k),1-uv.getY(k)));
+  for(let n=0;n<4;n++){const y=Float32Array.from({length:p.count},(_,k)=>p.getY(k));
+    for(let j=1;j<R-1;j++)for(let i=1;i<R-1;i++){const k=j*R+i;p.setY(k,(y[k]*4+y[k-1]+y[k+1]+y[k-R]+y[k+R])/8)}}
   g.computeVertexNormals();
   const G=(u,t)=>{
     const x=Math.max(0,Math.min(1,u))*(R-1), y=Math.max(0,Math.min(1,t))*(R-1), i=Math.min(R-2,x|0), j=Math.min(R-2,y|0), a=x-i, b=y-j;
@@ -165,6 +167,7 @@ $('build').onclick=()=>{try{
   const c=canvas(2048,2048),x=c.getContext('2d');
   x.fillStyle='#8c8a55';x.fillRect(0,0,2048,2048);
   if(texImg)x.drawImage(texImg,0,0,2048,2048);
+  else for(let n=0;n<60000;n++){x.fillStyle=['#7d8a45','#97925c','#9a7a55','#6f7d3f'][n%4];x.fillRect(Math.random()*2048,Math.random()*2048,3+Math.random()*6,3+Math.random()*6)}
   if(roadImg&&roadRGB){
     const rc=canvas(2048,2048),rx=rc.getContext('2d');rx.drawImage(roadImg,0,0,2048,2048);
     const a=rx.getImageData(0,0,2048,2048),b=x.getImageData(0,0,2048,2048),d=a.data;
@@ -201,7 +204,10 @@ $('build').onclick=()=>{try{
     ribbons(pick(path),1*k1,0xb5a58a,'paths',.7*k1);
     ribbons(pick(t=>t.railway),1.5*k1,0x6b4a35,'railways',1*k1);
     ribbons(pick(t=>t.waterway),4*k1,0x3f7fb0,'water',.6*k1);
-    const parts=[];
+    const parts=[], roofs=[];
+    const paint=(geo,hex)=>{const c=new THREE.Color(hex),n=geo.attributes.position.count,a=new Float32Array(n*3);for(let i=0;i<n;i++)c.toArray(a,i*3);geo.setAttribute('color',new THREE.BufferAttribute(a,3));return geo};
+    const slice=(geo,gr)=>{const o=new THREE.BufferGeometry();for(const [name,at] of Object.entries(geo.attributes))o.setAttribute(name,new THREE.BufferAttribute(at.array.slice(gr.start*at.itemSize,(gr.start+gr.count)*at.itemSize),at.itemSize));return o};
+    const any=a=>a[Math.random()*a.length|0];
     for(const e of osm){
       if(!e.tags.building||e.geometry.length<4)continue;
       const pts=e.geometry.slice(0,-1).map(q=>[((q.lon-W)/(E-W)-.5)*WIDTH,((N-q.lat)/(N-S)-.5)*depth]);
@@ -212,9 +218,22 @@ $('build').onclick=()=>{try{
       const m=parseFloat(e.tags.height)||parseFloat(e.tags['building:levels'])*3||4;
       const base=Math.min(...pts.map(([X,Z])=>H(X/WIDTH+.5,Z/depth+.5)));
       const b=new THREE.ExtrudeGeometry(new THREE.Shape(pts.map(([X,Z])=>new THREE.Vector2(X,-Z))),{depth:m*k1,bevelEnabled:false});
-      b.rotateX(-Math.PI/2);b.translate(0,base,0);parts.push(b);
+      b.rotateX(-Math.PI/2);b.translate(0,base,0);roofs.push(paint(slice(b,b.groups[0]),any([0x9b4a35,0x8d9196,0xb7b2a6,0x6e5a4c,0x5d7a6a])));
+      parts.push(paint(slice(b,b.groups[1]),any([0xf2e6d0,0xe3c9a3,0xd8d8d2,0xc98f6b,0xbcd0d6,0xffffff])));
     }
-    if(parts.length){const m=new THREE.Mesh(mergeGeometries(parts),new THREE.MeshStandardMaterial({color:0xd9c3a5}));m.name='buildings';model.add(m);}
+    const add=(list,name,opts)=>{if(!list.length)return;const m=new THREE.Mesh(mergeGeometries(list),new THREE.MeshStandardMaterial({vertexColors:true,...opts}));m.name=name;model.add(m)};
+    const wc=canvas(64,64),w2=wc.getContext('2d');w2.fillStyle='#e8e4da';w2.fillRect(0,0,64,64);w2.fillStyle='#3d5266';w2.fillRect(14,14,36,32);w2.fillStyle='#8fa9bd';w2.fillRect(31,14,2,32);
+    const win=new THREE.CanvasTexture(wc);win.colorSpace=THREE.SRGBColorSpace;win.wrapS=win.wrapT=THREE.RepeatWrapping;win.repeat.set(1/(3*k1),1/(3*k1));
+    add(parts,'buildings',{map:win});add(roofs,'roofs',{});
+    ribbons(pick(major),.15*k1,0xe8e4c8,'markings',1.15*k1);
+    const trunk=new THREE.CylinderGeometry(.25*k1,.35*k1,3*k1,5).toNonIndexed().translate(0,1.5*k1,0), crown=new THREE.IcosahedronGeometry(2.4*k1,0).translate(0,4.5*k1,0), trees=[];
+    for(const line of pick(t=>/residential|secondary|tertiary|primary|unclassified/.test(t.highway||'')))for(let i=1;i<line.length&&trees.length<5000;i++){
+      const q=line[i-1],r=line[i],X=((q[0]-W)/(E-W)-.5)*WIDTH,Z=((N-q[1])/(N-S)-.5)*depth,dx=(r[0]-q[0])/(E-W)*WIDTH,dz=(q[1]-r[1])/(N-S)*depth,len=Math.hypot(dx,dz);
+      for(let d=12*k1;d<len;d+=25*k1){const side=Math.random()<.5?-9*k1:9*k1,x2=X+dx*d/len-dz/len*side,z2=Z+dz*d/len+dx/len*side;
+        if(Math.abs(x2)>WIDTH/2||Math.abs(z2)>depth/2||hit(x2,z2))continue;
+        const y=ground(x2,z2);trees.push(paint(trunk.clone(),0x5a4030).translate(x2,y,z2),paint(crown.clone(),any([0x3f6b2f,0x55803a,0x2f5a30,0x8e6cc0])).translate(x2,y,z2));}
+    }
+    add(trees,'trees',{flatShading:true});
   }
   scene.add(model);
   const mid=H(.5,.5);ctl.target.set(0,mid,0);cam.position.set(0,mid+WIDTH*.6,WIDTH*.8);ctl.update();$('save').disabled=false;$('drive').disabled=false;say('Built. Drag to turn, pinch to zoom.');
