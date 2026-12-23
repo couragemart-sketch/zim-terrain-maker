@@ -1,0 +1,178 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Zim Terrain Maker</title>
+<style>
+:root{color-scheme:light dark;--bg:#eef1e8;--ink:#1f2a1f;--line:#aab59f;--go:#8a3b12}
+@media(prefers-color-scheme:dark){:root{--bg:#182018;--ink:#e8eee0;--line:#47553f;--go:#c4682f}}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif}
+main{max-width:640px;margin:auto;padding:16px}
+h1{font:700 1.7rem Georgia,serif;margin:0 0 8px}
+label{display:block;padding:10px 0;border-top:1px solid var(--line)}
+input,select{display:block;margin-top:6px;max-width:100%}
+button{font:inherit;padding:11px 14px;margin:6px 6px 6px 0;border:0;border-radius:6px;background:var(--go);color:#fff}
+button:disabled{opacity:.4}
+#view{height:60vh;border:1px solid var(--line);touch-action:none}
+#pick{width:100%;display:none}
+</style></head><body><main>
+<h1>Zim Terrain Maker</h1>
+<p>Use maps that cover exactly the same area, cropped to the same edges, north up.</p>
+<label>Place<select id="city"><option value="25.2,-22.45,33.1,-15.6">All of Zimbabwe</option><option value="31.03,-17.85,31.07,-17.81">Harare centre</option><option value="28.56,-20.17,28.60,-20.13">Bulawayo centre</option><option value="32.65,-18.99,32.69,-18.95">Mutare centre</option><option value="29.79,-19.47,29.83,-19.43">Gweru centre</option><option value="25.82,-17.95,25.86,-17.91">Victoria Falls</option></select></label>
+<button id="osm">Download buildings and infrastructure</button>
+<label>Heights: a grayscale heightmap (black low, white high)<input type="file" id="hm" accept="image/*"></label>
+<button id="real">Or download real heights for Zimbabwe</button>
+<label>Surface picture: aerial, relief or any map<input type="file" id="tex" accept="image/*"></label>
+<label>Road map image (optional). Tap a road on the preview to pick its colour.<input type="file" id="road" accept="image/*"></label>
+<canvas id="pick"></canvas>
+<label>Road lines as GeoJSON (optional, makes drivable road meshes)<input type="file" id="geo" accept=".json,.geojson"></label>
+<label>Area edges in degrees: west, south, east, north<input id="box" value="25.2,-22.45,33.1,-15.6"></label>
+<label>Detail<select id="res"><option value="128">Light</option><option value="256" selected>Medium</option><option value="512">High</option></select></label>
+<label>Height exaggeration<input type="range" id="ex" min="1" max="30" value="10"></label>
+<button id="build">Build 3D model</button><button id="save" disabled>Download GLB</button>
+<p id="msg" role="status"></p>
+<div id="view"></div>
+</main>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three';
+import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
+import {mergeGeometries} from 'three/addons/utils/BufferGeometryUtils.js';
+import {GLTFExporter} from 'three/addons/exporters/GLTFExporter.js';
+const $=id=>document.getElementById(id), say=t=>$('msg').textContent=t;
+let WIDTH=10000, osm=null; // model width in game units
+const reset=()=>{heights=null;osm=null};
+let heights=null, texImg=null, roadImg=null, roadRGB=null, geo=null, model=null;
+const canvas=(w,h)=>Object.assign(document.createElement('canvas'),{width:w,height:h});
+const loadImg=src=>new Promise((ok,no)=>{const i=new Image();i.crossOrigin='anonymous';i.onload=()=>ok(i);i.onerror=no;i.src=src});
+const fileImg=f=>loadImg(URL.createObjectURL(f));
+const bounds=()=>{const b=$('box').value.split(',').map(Number);if(b.length!==4||b.some(isNaN)||b[0]>=b[2]||b[1]>=b[3])throw Error('Check the area edges: west,south,east,north');return b};
+
+$('city').onchange=e=>{$('box').value=e.target.value;reset();$('ex').value=e.target.selectedIndex?1:10;say('Area changed. Download heights again.')};
+$('box').onchange=reset;
+$('osm').onclick=async()=>{try{
+  const [W,S,E,N]=bounds();
+  if(E-W>.1||N-S>.1)return say('Pick a city or an area under 0.1 degrees (about 10 km) for buildings.');
+  say('Downloading from OpenStreetMap…');
+  const bb=`(${S},${W},${N},${E})`;
+  const r=await fetch('https://overpass-api.de/api/interpreter',{method:'POST',body:new URLSearchParams({data:`[out:json][timeout:90];(way[building]${bb};way[highway]${bb};way[railway=rail]${bb};way[waterway]${bb};);out geom;`})});
+  if(!r.ok)throw Error('server busy, try again in a minute');
+  osm=(await r.json()).elements.filter(e=>e.geometry);
+  say(`${osm.filter(e=>e.tags.building).length} buildings and ${osm.filter(e=>!e.tags.building).length} roads, rails and rivers loaded.`);
+}catch(e){say('Download failed: '+e.message)}};
+
+$('hm').onchange=async e=>{
+  const i=await fileImg(e.target.files[0]), c=canvas(Math.min(i.width,1024),Math.min(i.height,1024)), x=c.getContext('2d');
+  x.drawImage(i,0,0,c.width,c.height);const d=x.getImageData(0,0,c.width,c.height).data;
+  // grayscale assumed: black = 150 m, white = 2600 m
+  heights={w:c.width,h:c.height,v:Float32Array.from({length:c.width*c.height},(_,k)=>150+d[k*4]/255*2450)};
+  say('Heightmap loaded.');
+};
+
+$('real').onclick=async()=>{try{
+  say('Downloading height tiles…');
+  const [W,S,E,N]=bounds(), Z=Math.max(5,Math.min(12,Math.floor(Math.log2(360/(E-W))+2))), n=2**Z;
+  const tx=lon=>(lon+180)/360*n, ty=lat=>(1-Math.asinh(Math.tan(lat*Math.PI/180))/Math.PI)/2*n;
+  const x0=Math.floor(tx(W)),x1=Math.floor(tx(E)),y0=Math.floor(ty(N)),y1=Math.floor(ty(S));
+  if((x1-x0+1)*(y1-y0+1)>100)throw Error('Area too large');
+  const c=canvas((x1-x0+1)*256,(y1-y0+1)*256),g=c.getContext('2d');
+  for(let x=x0;x<=x1;x++)for(let y=y0;y<=y1;y++)
+    g.drawImage(await loadImg(`https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${Z}/${x}/${y}.png`),(x-x0)*256,(y-y0)*256);
+  const d=g.getImageData(0,0,c.width,c.height).data, w=512,h=512,v=new Float32Array(w*h);
+  for(let j=0;j<h;j++)for(let i=0;i<w;i++){
+    const px=Math.min(c.width-1,Math.floor((tx(W+(E-W)*i/(w-1))-x0)*256));
+    const py=Math.min(c.height-1,Math.floor((ty(N-(N-S)*j/(h-1))-y0)*256));
+    const k=(py*c.width+px)*4;v[j*w+i]=d[k]*256+d[k+1]+d[k+2]/256-32768;
+  }
+  heights={w,h,v};say('Real heights loaded.');
+}catch(e){say('Download failed: '+(e.message||'check your connection'))}};
+
+$('tex').onchange=async e=>{texImg=await fileImg(e.target.files[0]);say('Surface picture loaded.')};
+$('road').onchange=async e=>{
+  roadImg=await fileImg(e.target.files[0]);roadRGB=null;
+  const c=$('pick');c.width=Math.min(roadImg.width,2048);c.height=c.width*roadImg.height/roadImg.width;
+  c.getContext('2d').drawImage(roadImg,0,0,c.width,c.height);c.style.display='block';say('Now tap a road.');
+};
+$('pick').onclick=e=>{const c=e.target,r=c.getBoundingClientRect();
+  roadRGB=c.getContext('2d').getImageData((e.clientX-r.left)*c.width/r.width,(e.clientY-r.top)*c.height/r.height,1,1).data;
+  say(`Road colour picked: ${roadRGB.slice(0,3)}`)};
+$('geo').onchange=async e=>{try{geo=JSON.parse(await e.target.files[0].text());say('Road lines loaded.')}catch{say('That file is not valid GeoJSON.')}};
+
+const renderer=new THREE.WebGLRenderer({antialias:true}), scene=new THREE.Scene();
+const cam=new THREE.PerspectiveCamera(50,1,10,100000);cam.position.set(0,7000,9000);
+$('view').append(renderer.domElement);
+const ctl=new OrbitControls(cam,renderer.domElement);
+scene.background=new THREE.Color(0x9fc3d6);
+const sun=new THREE.DirectionalLight(0xffffff,2);sun.position.set(-1,2,1);scene.add(sun,new THREE.AmbientLight(0xffffff,1));
+const fit=()=>{const e=$('view');renderer.setSize(e.clientWidth,e.clientHeight);cam.aspect=e.clientWidth/e.clientHeight;cam.updateProjectionMatrix()};
+addEventListener('resize',fit);fit();
+renderer.setAnimationLoop(()=>renderer.render(scene,cam));
+
+$('build').onclick=()=>{try{
+  if(!heights)return say('Add a heightmap or download real heights first.');
+  const [W,S,E,N]=bounds(), midCos=Math.cos((S+N)/2*Math.PI/180);
+  const mWide=(E-W)*111320*midCos; WIDTH=Math.min(mWide,10000); const k1=WIDTH/mWide, depth=WIDTH*(N-S)*110574/mWide;
+  const scale=WIDTH/mWide*$('ex').value, R=+$('res').value;
+  const H=(u,t)=>{ // bilinear height, u east, t south, 0..1
+    const {w,h,v}=heights, x=u*(w-1), y=t*(h-1), i=Math.min(w-2,x|0), j=Math.min(h-2,y|0), a=x-i, b=y-j;
+    return ((v[j*w+i]*(1-a)+v[j*w+i+1]*a)*(1-b)+(v[(j+1)*w+i]*(1-a)+v[(j+1)*w+i+1]*a)*b)*scale;
+  };
+  const g=new THREE.PlaneGeometry(WIDTH,depth,R-1,R-1);g.rotateX(-Math.PI/2);
+  const p=g.attributes.position,uv=g.attributes.uv;
+  for(let k=0;k<p.count;k++)p.setY(k,H(uv.getX(k),1-uv.getY(k)));
+  g.computeVertexNormals();
+  const c=canvas(2048,2048),x=c.getContext('2d');
+  x.fillStyle='#8c8a55';x.fillRect(0,0,2048,2048);
+  if(texImg)x.drawImage(texImg,0,0,2048,2048);
+  if(roadImg&&roadRGB){
+    const rc=canvas(2048,2048),rx=rc.getContext('2d');rx.drawImage(roadImg,0,0,2048,2048);
+    const a=rx.getImageData(0,0,2048,2048),b=x.getImageData(0,0,2048,2048),d=a.data;
+    for(let k=0;k<d.length;k+=4)if(Math.abs(d[k]-roadRGB[0])+Math.abs(d[k+1]-roadRGB[1])+Math.abs(d[k+2]-roadRGB[2])<60)b.data.set([45,45,48,255],k);
+    x.putImageData(b,0,0);
+  }
+  const map=new THREE.CanvasTexture(c);map.colorSpace=THREE.SRGBColorSpace;
+  if(model)scene.remove(model);
+  model=new THREE.Group();
+  const land=new THREE.Mesh(g,new THREE.MeshStandardMaterial({map,roughness:1}));land.name='terrain';model.add(land);
+  const ribbons=(lines,half,color,name,lift)=>{
+    const pos=[], step=depth/(R-1)/2;
+        for(const line of lines)for(let s=1;s<line.length;s++){
+      const P=q=>[(q[0]-W)/(E-W),(N-q[1])/(N-S)], A=P(line[s-1]), B=P(line[s]);
+      const dx=(B[0]-A[0])*WIDTH, dz=(B[1]-A[1])*depth, len=Math.hypot(dx,dz); if(!len)continue;
+      const ox=-dz/len*half, oz=dx/len*half, parts=Math.ceil(len/step);
+      const V=(f,side)=>{const u=A[0]+(B[0]-A[0])*f,t=A[1]+(B[1]-A[1])*f,X=(u-.5)*WIDTH+ox*side,Z=(t-.5)*depth+oz*side;
+        return [X,H(Math.max(0,Math.min(1,X/WIDTH+.5)),Math.max(0,Math.min(1,Z/depth+.5)))+lift,Z]};
+      for(let q=0;q<parts;q++){const f=q/parts,h=(q+1)/parts;
+        if([A,B].some(e=>e[0]<0||e[0]>1||e[1]<0||e[1]>1))break;
+        pos.push(...V(f,1),...V(h,1),...V(f,-1),...V(f,-1),...V(h,1),...V(h,-1));}
+    }
+    if(pos.length){const rg=new THREE.BufferGeometry();rg.setAttribute('position',new THREE.Float32BufferAttribute(pos,3));rg.computeVertexNormals();
+      const m=new THREE.Mesh(rg,new THREE.MeshStandardMaterial({color,side:THREE.DoubleSide}));m.name=name;model.add(m);}
+  };
+  if(geo)ribbons((geo.features||[]).flatMap(f=>f.geometry?.type==='LineString'?[f.geometry.coordinates]:f.geometry?.type==='MultiLineString'?f.geometry.coordinates:[]),Math.max(4*k1,3),0x2d2d30,'roads',Math.max(k1,.4));
+  if(osm){
+    const ll=e=>e.geometry.map(q=>[q.lon,q.lat]), pick=f=>osm.filter(e=>!e.tags.building&&f(e.tags)).map(ll);
+    const major=t=>/motorway|trunk|primary|secondary/.test(t.highway||''), path=t=>/footway|path|steps|cycleway|pedestrian/.test(t.highway||'');
+    ribbons(pick(major),6*k1,0x2d2d30,'roads_main',.5*k1);
+    ribbons(pick(t=>t.highway&&!major(t)&&!path(t)),3.5*k1,0x45454a,'roads_local',.4*k1);
+    ribbons(pick(path),1*k1,0xb5a58a,'paths',.3*k1);
+    ribbons(pick(t=>t.railway),1.5*k1,0x6b4a35,'railways',.6*k1);
+    ribbons(pick(t=>t.waterway),4*k1,0x3f7fb0,'water',.2*k1);
+    const parts=[];
+    for(const e of osm){
+      if(!e.tags.building||e.geometry.length<4)continue;
+      const pts=e.geometry.slice(0,-1).map(q=>[((q.lon-W)/(E-W)-.5)*WIDTH,((N-q.lat)/(N-S)-.5)*depth]);
+      if(pts.some(([X,Z])=>Math.abs(X)>WIDTH/2||Math.abs(Z)>depth/2))continue;
+      const m=parseFloat(e.tags.height)||parseFloat(e.tags['building:levels'])*3||4;
+      const base=Math.min(...pts.map(([X,Z])=>H(X/WIDTH+.5,Z/depth+.5)));
+      const b=new THREE.ExtrudeGeometry(new THREE.Shape(pts.map(([X,Z])=>new THREE.Vector2(X,-Z))),{depth:m*k1,bevelEnabled:false});
+      b.rotateX(-Math.PI/2);b.translate(0,base,0);parts.push(b);
+    }
+    if(parts.length){const m=new THREE.Mesh(mergeGeometries(parts),new THREE.MeshStandardMaterial({color:0xd9c3a5}));m.name='buildings';model.add(m);}
+  }
+  scene.add(model);
+  const mid=H(.5,.5);ctl.target.set(0,mid,0);cam.position.set(0,mid+WIDTH*.6,WIDTH*.8);ctl.update();$('save').disabled=false;say('Built. Drag to turn, pinch to zoom.');
+}catch(e){say(e.message)}};
+
+$('save').onclick=()=>new GLTFExporter().parse(model,buf=>{
+  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([buf]));a.download='zimbabwe.glb';a.click();
+},e=>say('Export failed: '+e.message),{binary:true});
+</script></body></html>
